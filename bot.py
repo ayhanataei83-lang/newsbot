@@ -2,8 +2,15 @@ import html, json, os, re, time
 import urllib.parse, urllib.request
 import xml.etree.ElementTree as ET
 
-# فقط خبرهایی ارسال می‌شوند که یکی از این‌ها را داشته باشند
-KEYWORDS = ["ایران", "تهران", "تحریم", "تنگه هرمز", "برجام", "سپاه", "خامنه", "پزشکیان"]
+# خبرهای مربوط به ایران (خبر آمریکا فقط وقتی می‌آید که یکی از این‌ها را داشته باشد)
+IRAN = ["ایران", "تهران", "تنگه هرمز", "برجام", "سپاه", "خامنه", "پزشکیان"]
+
+# تعطیلی: یک کلمه از CLOSED و یک کلمه از PLACES
+CLOSED = ["تعطیل", "غیرحضوری", "غیر حضوری", "مجازی شد", "دورکار"]
+PLACES = ["استان", "تهران", "البرز", "اصفهان", "فارس", "خراسان", "آذربایجان", "اردبیل",
+          "ایلام", "بوشهر", "چهارمحال", "خوزستان", "زنجان", "سمنان", "سیستان", "قزوین",
+          "قم", "کردستان", "کرمان", "کرمانشاه", "کهگیلویه", "گلستان", "گیلان", "لرستان",
+          "مازندران", "مرکزی", "هرمزگان", "همدان", "یزد"]
 
 MAX_PER_RUN = 5
 STATE = "sent.json"
@@ -15,7 +22,8 @@ def norm(text):
 
 def relevant(text):
     text = norm(text)
-    return any(norm(k) in text for k in KEYWORDS)
+    has = lambda words: any(norm(w) in text for w in words)
+    return has(IRAN) or (has(CLOSED) and has(PLACES))
 
 
 def parse(data):
@@ -60,15 +68,60 @@ def fetch(url):
         return r.read()
 
 
+def api(token, method, **params):
+    for k, v in params.items():
+        if isinstance(v, (dict, list)):
+            params[k] = json.dumps(v)
+    body = urllib.parse.urlencode(params).encode()
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    with urllib.request.urlopen(url, body, timeout=30) as r:
+        return json.load(r).get("result")
+
+
 def send(token, chat, text):
-    body = urllib.parse.urlencode({"chat_id": chat, "text": text, "parse_mode": "HTML"}).encode()
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    urllib.request.urlopen(url, body, timeout=30).close()
+    buttons = [[{"text": "✅ بفرست", "callback_data": "ok"},
+                {"text": "❌ نه", "callback_data": "no"}]]
+    api(token, "sendMessage", chat_id=chat, text=text, parse_mode="HTML",
+        reply_markup={"inline_keyboard": buttons})
+
+
+def handle_buttons(token, channel, admin, state):
+    updates = api(token, "getUpdates", offset=state.get("_offset", 0),
+                  allowed_updates=["callback_query"])
+    done = state.setdefault("_done", [])
+    for u in updates:
+        state["_offset"] = u["update_id"] + 1
+        q = u.get("callback_query")
+        if not q or str(q["from"]["id"]) != admin or q["data"] not in ("ok", "no"):
+            continue
+        mid = q["message"]["message_id"]
+        if mid in done:
+            continue
+        try:
+            if q["data"] == "ok":
+                api(token, "copyMessage", chat_id=channel, from_chat_id=admin, message_id=mid)
+            done.append(mid)
+            label = "✅ در چنل رفت" if q["data"] == "ok" else "❌ رد شد"
+            api(token, "editMessageReplyMarkup", chat_id=admin, message_id=mid,
+                reply_markup={"inline_keyboard": [[{"text": label, "callback_data": "x"}]]})
+        except Exception as e:
+            print("خطا در دکمه", e)
+
+
+def save(state):
+    data = {k: v[-500:] if isinstance(v, list) else v for k, v in state.items()}
+    with open(STATE, "w") as f:
+        json.dump(data, f)
 
 
 def main():
-    token, chat = os.environ["TELEGRAM_TOKEN"], os.environ["CHANNEL_ID"]
+    token, channel = os.environ["TELEGRAM_TOKEN"], os.environ["CHANNEL_ID"].strip()
+    admin = os.environ["ADMIN_ID"].strip()
     state = json.load(open(STATE)) if os.path.exists(STATE) else {}
+    try:
+        handle_buttons(token, channel, admin, state)
+    finally:
+        save(state)
     queue = []
     for line in load_sources():
         try:
@@ -96,11 +149,11 @@ def main():
         for line, name, title, link, summary in reversed(queue):
             text = (f"🔴 <b>{html.escape(title)}</b>\n\n{html.escape(summary[:300])}\n\n"
                     f'<a href="{html.escape(link)}">{html.escape(name)}</a>')
-            send(token, chat, text)
+            send(token, admin, text)
             state.setdefault(line, []).append(link)
             time.sleep(3)
     finally:
-        json.dump({k: v[-500:] for k, v in state.items()}, open(STATE, "w"))
+        save(state)
 
 
 if __name__ == "__main__":
